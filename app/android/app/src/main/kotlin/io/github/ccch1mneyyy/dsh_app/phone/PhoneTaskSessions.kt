@@ -168,13 +168,40 @@ class PhoneTaskSessions(
     // Retired/paused/draining holders remain here until their original cleanup succeeds.
     private val backgroundHolders = linkedSetOf<Task>()
 
-    private class Parked(val launch: Long, val domain: CompanionDomain?, val session: String, val taskId: Long, var lastRun: String, var idleSince: Long) {
+    private class Parked(val launch: Long, val domain: CompanionDomain?, val session: String, val taskId: Long,
+                         val ownerRun: String, var lastRun: String, var idleSince: Long) {
         var releasing = false
         var closeRequested = false
         var cleanupFailed = false
     }
+    private data class ReleaseReceipt(
+        val sessionId: String,
+        val runId: String,
+        val taskId: Long,
+        val releasedAtMs: Long,
+        val parkedCleanup: Boolean,
+    ) {
+        fun toMap(): Map<String, Any?> = linkedMapOf(
+            "released" to true,
+            "sessionId" to sessionId,
+            "runId" to runId,
+            "taskId" to taskId,
+            "releasedAtMs" to releasedAtMs,
+            "parkedCleanup" to parkedCleanup,
+            "evidence" to "BackgroundDisplay release handshake (released+taskScopeEmpty or neverCreated)",
+        )
+    }
+    private class ResourceProbe(
+        val status: Map<String, Any?>,
+        val task: Task?,
+        val parked: Parked?,
+        val taskId: Long?,
+    )
     // The only physical identifier here is the retired task ID, used for cleanup. No driver or grant.
     private val parked = linkedMapOf<Long, Parked>()
+    // A positive physical release receipt is kept separately from Task.resourcesReleased, because
+    // the latter is also set when a display is merely parked (still physically held).
+    private val releaseReceipts = LinkedHashMap<Key, ReleaseReceipt>()
     // Only session IDs already occupying this launch's bounded run registry are retained here.
     private val removedHostSessions = hashSetOf<String>()
     private fun heldSlotCount() = backgroundHolders.size + parked.size
@@ -732,6 +759,8 @@ class PhoneTaskSessions(
             if (known.isNotEmpty() || unknown) appHolders += task
             task.resourcesReleased = false
             task.resourceTaskId = call.owner.taskId
+            // A new physical lease invalidates any older release receipt for this run.
+            releaseReceipts.remove(Key(task.sessionId, task.runId))
             null
         }
         synchronized(lock) {
@@ -953,13 +982,18 @@ class PhoneTaskSessions(
             synchronized(lock) {
                 // A real delete, stop or retirement may have arrived while the original resource was sealing.
                 if (!eligible()) false else {
-                    parked[taskId] = Parked(callerLaunch, task.companionDomain, session, taskId, run, clock())
+                    parked[taskId] = Parked(callerLaunch, task.companionDomain, session, taskId, run, run, clock())
                     backgroundHolders.remove(task)
                     true
                 }
             }
         } else false
-        if (!retained) settleResources(taskId) // Original owner only; may block in platform IPC.
+        if (!retained) {
+            settleResources(taskId) // Original owner only; may block in platform IPC.
+            if (task.companionDomain == null) synchronized(lock) {
+                recordReleaseLocked(task.sessionId, task.runId, taskId, parkedCleanup = false)
+            }
+        }
         val retiredWorker = synchronized(lock) {
             task.resourcesReleased = true
             if (mainHolder === task) mainHolder = null
@@ -978,12 +1012,184 @@ class PhoneTaskSessions(
 
     /** Only passive metadata leaves the registry, including after an old run has retired. */
     private fun Parked.status(): Map<String, Any?> = mapOf("taskId" to taskId, "sessionId" to session,
-        "launch" to launch, "source" to if (domain == null) "engine" else "companion",
+        "runId" to ownerRun, "launch" to launch, "source" to if (domain == null) "engine" else "companion",
         "cleanupFailed" to cleanupFailed, "releasing" to releasing)
 
     fun parkedDisplay(taskId: Long): Map<String, Any?>? = synchronized(lock) { parked[taskId]?.status() }
 
     fun parkedDisplays(): List<Map<String, Any?>> = synchronized(lock) { parked.values.map { it.status() } }
+
+    /** Must be called with [lock] held. Receipts are in-memory evidence for this launch only. */
+    private fun recordReleaseLocked(sessionId: String?, runId: String?, taskId: Long, parkedCleanup: Boolean) {
+        if (sessionId == null || runId == null) return
+        val key = Key(sessionId, runId)
+        releaseReceipts.remove(key)
+        releaseReceipts[key] = ReleaseReceipt(sessionId, runId, taskId, clock(), parkedCleanup)
+        while (releaseReceipts.size > MAX_RUNS_PER_LAUNCH) {
+            val oldest = releaseReceipts.keys.iterator()
+            if (!oldest.hasNext()) break
+            oldest.next()
+            oldest.remove()
+        }
+    }
+
+    private fun engineTaskLocked(sessionId: String, runId: String): Task? {
+        val key = Key(sessionId, runId)
+        return entries[key]?.takeIf { it.companionDomain == null }
+            ?: retiring.firstOrNull { it.companionDomain == null && it.sessionId == sessionId && it.runId == runId }
+    }
+
+    private fun taskResourceState(task: Task, snapshot: PhoneTasks.Snapshot, parked: Parked?): String {
+        if (task.cleanupFailed || parked?.cleanupFailed == true) return "cleanup_failed"
+        if (parked?.releasing == true) return "releasing"
+        if (parked != null) return "parked"
+        if (task.closing || task.cancelling || task.ending || task.endRequested && !task.endSettled) return "releasing"
+        if (task.pending > 0 || task.running || snapshot.active || !task.resourcesReleased) return "active"
+        if (releaseReceipts.containsKey(Key(task.sessionId, task.runId))) return "released"
+        return "unknown"
+    }
+
+    private fun parkedResourceState(parked: Parked): String = when {
+        parked.cleanupFailed -> "cleanup_failed"
+        parked.releasing -> "releasing"
+        else -> "parked"
+    }
+
+    private fun taskResourceMap(task: Task, snapshot: PhoneTasks.Snapshot, parked: Parked?,
+                                state: String): Map<String, Any?> {
+        val map = linkedMapOf<String, Any?>(
+            "kind" to "run",
+            "taskId" to snapshot.id,
+            "sessionId" to task.sessionId,
+            "runId" to task.runId,
+            "source" to "engine",
+            "state" to state,
+            "active" to (snapshot.active || task.pending > 0 || task.running),
+            "backgroundSlot" to (task in backgroundHolders || parked != null),
+            "parked" to (parked != null),
+            "releasing" to (parked?.releasing == true || task.closing || task.cancelling || task.ending ||
+                task.endRequested && !task.endSettled),
+            "cleanupFailed" to (task.cleanupFailed || parked?.cleanupFailed == true),
+            "endRequested" to task.endRequested,
+            "endSettled" to task.endSettled,
+        )
+        if (parked != null && parked.ownerRun != task.runId) map["parkedRunId"] = parked.ownerRun
+        return map
+    }
+
+    private fun parkedResourceMap(parked: Parked, state: String): Map<String, Any?> = linkedMapOf(
+        "kind" to "run",
+        "taskId" to parked.taskId,
+        "sessionId" to parked.session,
+        "runId" to parked.ownerRun,
+        "source" to "engine",
+        "state" to state,
+        "active" to false,
+        "backgroundSlot" to true,
+        "parked" to true,
+        "releasing" to parked.releasing,
+        "cleanupFailed" to parked.cleanupFailed,
+        "endRequested" to true,
+        "endSettled" to true,
+    )
+
+    private fun probeResourceLocked(sessionId: String, runId: String): ResourceProbe {
+        val key = Key(sessionId, runId)
+        val task = engineTaskLocked(sessionId, runId)
+        val resources = mutableListOf<Map<String, Any?>>()
+        var parkedForTask: Parked? = null
+        var selectedTaskId: Long? = null
+        if (task != null) {
+            val snapshot = task.retired ?: task.tasks.snapshot()
+            parkedForTask = parked[snapshot.id]?.takeIf { it.domain == null && it.session == sessionId }
+            resources += taskResourceMap(task, snapshot, parkedForTask, taskResourceState(task, snapshot, parkedForTask))
+            selectedTaskId = snapshot.id
+        }
+        if (parkedForTask == null) {
+            val parkedOnly = parked.values.firstOrNull {
+                it.domain == null && it.session == sessionId && it.ownerRun == runId
+            }
+            if (parkedOnly != null) {
+                parkedForTask = parkedOnly
+                resources += parkedResourceMap(parkedOnly, parkedResourceState(parkedOnly))
+                selectedTaskId = parkedOnly.taskId
+            }
+        }
+        val receipt = releaseReceipts[key]?.takeIf { it.sessionId == sessionId && it.runId == runId }
+        val states = resources.mapNotNull { it["state"] as? String }
+        val state = when {
+            "cleanup_failed" in states -> "cleanup_failed"
+            "releasing" in states -> "releasing"
+            "parked" in states -> "parked"
+            "active" in states -> "active"
+            "released" in states -> "released"
+            states.isNotEmpty() -> "unknown"
+            receipt != null -> "released"
+            else -> "unknown"
+        }
+        val status = linkedMapOf<String, Any?>(
+            "v" to 1,
+            "sessionId" to sessionId,
+            "runId" to runId,
+            "state" to state,
+            "resources" to resources,
+            "observedAtMs" to clock(),
+        )
+        if (state == "released" && receipt != null) status["receipt"] = receipt.toMap()
+        return ResourceProbe(status, task, parkedForTask, selectedTaskId ?: parkedForTask?.taskId)
+    }
+
+    /** Run-scoped resource state in the engine domain; never returns another session/run. */
+    fun resourceStatus(sessionId: String, runId: String): Map<String, Any?> =
+        synchronized(lock) { probeResourceLocked(sessionId, runId).status }
+
+    /**
+     * Release resources for exactly [sessionId]/[runId] in the engine domain.
+     *
+     * Parked displays are cleaned up and awaited. An active run is stopped only when
+     * [includeActive] is true. Cleanup failures are retried once by this explicit call;
+     * the returned state is always re-read from the actual resource registry.
+     */
+    fun releaseResources(sessionId: String, runId: String, includeActive: Boolean = false,
+                         timeoutMs: Long = 15_000L): Map<String, Any?> {
+        val deadline = clock() + timeoutMs.coerceAtLeast(0L)
+        var stopRequested = false
+        var releaseRequested = false
+        var retryRequested = false
+        while (true) {
+            val probe = synchronized(lock) { probeResourceLocked(sessionId, runId) }
+            val state = probe.status["state"] as? String ?: "unknown"
+            if (state == "released" || state == "unknown") return probe.status
+            if (state == "cleanup_failed") {
+                if (retryRequested) return probe.status
+                retryRequested = true
+                val taskId = probe.taskId ?: return probe.status
+                retryCleanup(taskId)
+                continue
+            }
+            if (state == "active") {
+                if (!includeActive) return probe.status
+                if (!stopRequested) {
+                    val task = probe.task ?: return probe.status
+                    stopRequested = true
+                    if (!stop(task, "资源释放请求")) return probe.status
+                    continue
+                }
+            }
+            if (state == "parked" && probe.parked != null && !releaseRequested) {
+                releaseRequested = true
+                releaseParked(probe.parked)
+                continue
+            }
+            val remaining = deadline - clock()
+            if (remaining <= 0) {
+                return synchronized(lock) { probeResourceLocked(sessionId, runId).status }
+            }
+            synchronized(lock) {
+                lock.wait(minOf(100L, remaining))
+            }
+        }
+    }
 
     /** Actual local host deletion. A stale host generation cannot close a later session. */
     fun sessionRemoved(launch: Long, session: String): Boolean {
@@ -1062,7 +1268,12 @@ class PhoneTaskSessions(
                     val requested = idleAttempt && !confirmed && screen.closeRequested
                     screen.closeRequested = false
                     if (!requested && parked[screen.taskId] === screen) {
-                        if (confirmed) parked.remove(screen.taskId) else {
+                        if (confirmed) {
+                            parked.remove(screen.taskId)
+                            if (screen.domain == null) {
+                                recordReleaseLocked(screen.session, screen.ownerRun, screen.taskId, parkedCleanup = true)
+                            }
+                        } else {
                             screen.cleanupFailed = true
                             // An occupied display may empty later. Retry on the idle interval, not every tick.
                             screen.idleSince = clock()
@@ -1337,6 +1548,7 @@ class PhoneTaskSessions(
                 entries.clear()
                 endedRuns.clear()
                 retainedRuns.clear()
+                releaseReceipts.clear()
                 removedHostSessions.clear()
                 stoppedSessions.clear()
                 recoverableStoppedSessions.clear()

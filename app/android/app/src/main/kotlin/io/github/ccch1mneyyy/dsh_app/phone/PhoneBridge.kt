@@ -47,6 +47,9 @@ class PhoneBridge(
     private val skillWork: (McpServer.Dispatch.Skills) -> (() -> String) = { request ->
         { McpServer.error(request.id, McpServer.METHOD_NOT_FOUND, "Skill service unavailable") }
     },
+    private val resourceWork: (McpServer.Dispatch.Resources) -> (() -> String) = { request ->
+        { McpServer.error(request.id, McpServer.METHOD_NOT_FOUND, "Resource service unavailable") }
+    },
 ) {
     class EndWork(val reply: String, val finish: () -> Unit)
     @Volatile private var running = false
@@ -242,6 +245,19 @@ class PhoneBridge(
                             // accepted end intent. ACK means admission is fenced, not work drained.
                             calls.execute { finish.finish() }
                             send(finish.reply)
+                        }
+                        is McpServer.Dispatch.Resources -> {
+                            val work = synchronized(this@PhoneBridge) {
+                                if (current(token)) resourceWork(d) else null
+                            } ?: break
+                            // Status/release can wait for the real cleanup handshake; keep the
+                            // bridge reader responsive and send the reply only when it finishes.
+                            calls.execute {
+                                val reply = runCatching { work() }.getOrElse {
+                                    McpServer.error(d.id, -32603, "Phone resource request failed")
+                                }
+                                runCatching { send(reply) }
+                            }
                         }
                         is McpServer.Dispatch.Call -> {
                             // Admission and stop share the launch lock; queued work carries its epoch.

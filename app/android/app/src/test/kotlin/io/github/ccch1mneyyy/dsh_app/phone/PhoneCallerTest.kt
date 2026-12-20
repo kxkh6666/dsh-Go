@@ -229,4 +229,43 @@ class PhoneCallerTest {
         }
     }
 
+    @Test fun phoneResourcesRpcIsVersionedRunScopedAndNotAModelTool() {
+        val server = McpServer(PhoneToolCatalog.listJson(), { _, _, _ -> ToolOutput("unexpected") })
+        fun wire(params: Any?, id: Boolean = true) = Json.write(buildMap<String, Any?> {
+            put("jsonrpc", "2.0"); if (id) put("id", 7L); put("method", "dsh-go/phone-resources"); put("params", params)
+        })
+        val status = server.dispatch(wire(mapOf("v" to 1L, "op" to "status", "sessionId" to "A", "runId" to "r1"))) as McpServer.Dispatch.Resources
+        assertEquals("status", status.op)
+        assertEquals("A", status.sessionId)
+        assertEquals("r1", status.runId)
+        assertFalse(status.includeActive)
+        val release = server.dispatch(wire(mapOf("v" to 1L, "op" to "release", "sessionId" to "A", "runId" to "r1",
+            "includeActive" to true))) as McpServer.Dispatch.Resources
+        assertEquals("release", release.op)
+        assertTrue(release.includeActive)
+        assertSame(McpServer.Dispatch.None, server.dispatch(wire(mapOf("v" to 1L, "op" to "status",
+            "sessionId" to "A", "runId" to "r1"), id = false)))
+        for (bad in listOf(
+            null,
+            mapOf("v" to 2L, "op" to "status", "sessionId" to "A", "runId" to "r1"),
+            mapOf("v" to 1L, "op" to "status", "sessionId" to "", "runId" to "r1"),
+            mapOf("v" to 1L, "op" to "status", "sessionId" to "A", "runId" to "r\n1"),
+            mapOf("v" to 1L, "op" to "delete", "sessionId" to "A", "runId" to "r1"),
+            mapOf("v" to 1L, "op" to "release", "sessionId" to "A", "runId" to "r1", "includeActive" to "yes"),
+        )) {
+            val reply = server.dispatch(wire(bad)) as McpServer.Dispatch.Reply
+            assertEquals(McpServer.INVALID_PARAMS.toLong(), ((Json.parse(reply.line) as Map<*, *>)["error"] as Map<*, *>)["code"])
+        }
+        val init = (Json.parse(server.handle("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}""")!!) as Map<*, *>)
+        val experimental = ((init["result"] as Map<*, *>)["capabilities"] as Map<*, *>)["experimental"] as Map<*, *>
+        val resources = experimental["dsh-go/phone-resources"] as Map<*, *>
+        assertEquals(1L, resources["v"])
+        assertEquals(true, resources["status"])
+        assertEquals(true, resources["release"])
+        val listed = (Json.parse(server.handle("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!!) as Map<*, *>)
+        val names = ((listed["result"] as Map<*, *>)["tools"] as List<*>).map { (it as Map<*, *>)["name"] }
+        assertEquals(PhoneToolCatalog.names + PhoneToolCatalog.TASK, names)
+        assertFalse(names.contains("dsh-go/phone-resources"))
+    }
+
 }

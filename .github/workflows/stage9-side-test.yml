@@ -7,6 +7,9 @@ name: Stage9 side-by-side test APK
 # it is a separate licensed asset; phone control itself is unaffected.
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - stage9-resource-lifecycle
 
 permissions:
   contents: read

@@ -71,19 +71,19 @@ class PhoneBackgroundCapacityTest {
             { tasks, _ -> core(tasks) }, legacy, core(legacy), { changed() }, settleResources = { cleanup(it) },
             createBackgroundWorker = { SerialWorker("capacity-background", time::get) { false }.also { backgroundWorkers += it } },
             backgroundCapacity = { limit }, parkScreen = park, prepareBackground = { task, owner -> prepare(task, owner) })
-        fun task(session: String) = sessions.all().single { it.sessionId == session }
-        fun open(session: String, target: PhoneAppIdentity = a): ToolOutput = sessions.run(
-            sessions.admit(PhoneCaller(session, "run", "call", runLifecycle = 1)), PhoneToolCatalog.OPEN,
+        fun task(session: String, run: String = "run") = sessions.all().single { it.sessionId == session && it.runId == run }
+        fun open(session: String, target: PhoneAppIdentity = a, run: String = "run"): ToolOutput = sessions.run(
+            sessions.admit(PhoneCaller(session, run, "call", runLifecycle = 1)), PhoneToolCatalog.OPEN,
             mapOf("app" to target.packageName, "background" to true))
-        fun screen(session: String, background: Boolean = false) = sessions.run(
-            sessions.admit(PhoneCaller(session, "run", "call", runLifecycle = 1)), PhoneToolCatalog.SCREEN, mapOf("background" to background))
+        fun screen(session: String, background: Boolean = false, run: String = "run") = sessions.run(
+            sessions.admit(PhoneCaller(session, run, "call", runLifecycle = 1)), PhoneToolCatalog.SCREEN, mapOf("background" to background))
         fun waitFor(session: String, screen: String): CountDownLatch {
             val latch = CountDownLatch(1)
             changed = { if (sessions.snapshot().any { it["sessionId"] == session && it["waitingForScreen"] == screen }) latch.countDown() }
             return latch
         }
         fun capacity(value: Int) { limit = value; sessions.backgroundCapacityChanged() }
-        fun view(session: String) = sessions.snapshot().single { it["sessionId"] == session }
+        fun view(session: String, run: String = "run") = sessions.snapshot().single { it["sessionId"] == session && it["runId"] == run }
         fun holdWaiting(session: String, screen: String, release: CountDownLatch): CountDownLatch {
             val entered = CountDownLatch(1)
             val claimed = java.util.concurrent.atomic.AtomicBoolean()
@@ -99,7 +99,7 @@ class PhoneBackgroundCapacityTest {
             }
             return entered
         }
-        fun end(session: String) { sessions.admitEnd(session, "run")?.let(sessions::settleEnd) }
+        fun end(session: String, run: String = "run") { sessions.admitEnd(session, run)?.let(sessions::settleEnd) }
         override fun close() { pool.shutdownNow(); worker.shutdown(); backgroundWorkers.toList().forEach { it.shutdown() } }
     }
 
@@ -922,6 +922,123 @@ class PhoneBackgroundCapacityTest {
                 assertFalse(next.get(5, TimeUnit.SECONDS).isError)
                 assertNull(f.sessions.parkedDisplay(oldId))
             } finally { finish.countDown() }
+        }
+    }
+
+    @Test fun resourceStatusIsRunScopedAndReleasedOnlyAfterPhysicalCleanup() {
+        Fixture(park = { true }).use { f ->
+            assertFalse(f.screen("A", true).isError)
+            assertEquals("active", f.sessions.resourceStatus("A", "run")["state"])
+            val taskId = f.task("A").tasks.snapshot().id
+            f.end("A")
+            val parked = f.sessions.resourceStatus("A", "run")
+            assertEquals("parked", parked["state"])
+            assertFalse(parked.containsKey("receipt"))
+            val entry = (parked["resources"] as List<*>).single() as Map<*, *>
+            assertEquals(taskId, entry["taskId"])
+            assertEquals(true, entry["parked"])
+            assertEquals("unknown", f.sessions.resourceStatus("A", "other")["state"])
+            val released = f.sessions.releaseResources("A", "run")
+            assertEquals("released", released["state"])
+            val receipt = released["receipt"] as Map<*, *>
+            assertEquals(true, receipt["released"])
+            assertEquals(taskId, receipt["taskId"])
+            assertTrue(f.sessions.parkedDisplays().isEmpty())
+            assertEquals(0, f.sessions.backgroundHeldSlots())
+            assertEquals("released", f.sessions.resourceStatus("A", "run")["state"])
+        }
+    }
+
+    @Test fun releaseResourcesStopsActiveWorkOnlyWhenRequested() {
+        Fixture(park = { true }).use { f ->
+            assertFalse(f.screen("A", true).isError)
+            val kept = f.sessions.releaseResources("A", "run")
+            assertEquals("active", kept["state"])
+            assertEquals(1, f.sessions.backgroundHeldSlots())
+            val released = f.sessions.releaseResources("A", "run", includeActive = true, timeoutMs = 5_000)
+            assertEquals("released", released["state"])
+            assertTrue((released["receipt"] as Map<*, *>).containsKey("released"))
+            assertEquals(0, f.sessions.backgroundHeldSlots())
+            assertEquals("released", f.sessions.resourceStatus("A", "run")["state"])
+        }
+    }
+
+    @Test fun cleanupFailureIsReportedAndAnExplicitRetryCanRelease() {
+        Fixture(park = { true }).use { f ->
+            assertFalse(f.screen("A", true).isError)
+            val taskId = f.task("A").tasks.snapshot().id
+            f.end("A")
+            f.cleanup = { error("release unconfirmed") }
+            val failed = f.sessions.releaseResources("A", "run")
+            assertEquals("cleanup_failed", failed["state"])
+            assertFalse(failed.containsKey("receipt"))
+            assertEquals(true, f.sessions.parkedDisplay(taskId)?.get("cleanupFailed"))
+            assertTrue(f.sessions.parkedDisplays().isNotEmpty())
+            f.cleanup = {}
+            val released = f.sessions.releaseResources("A", "run")
+            assertEquals("released", released["state"])
+            assertTrue((released["receipt"] as Map<*, *>).containsKey("released"))
+            assertTrue(f.sessions.parkedDisplays().isEmpty())
+            assertEquals(0, f.sessions.backgroundHeldSlots())
+        }
+    }
+
+    @Test fun resourceReleaseIsScopedToTheExactSessionAndRun() {
+        Fixture(park = { true }).use { f ->
+            f.capacity(2)
+            assertFalse(f.screen("A", true).isError)
+            assertFalse(f.screen("B", true).isError)
+            f.end("A"); f.end("B")
+            assertEquals("unknown", f.sessions.releaseResources("C", "run")["state"])
+            assertEquals("released", f.sessions.releaseResources("A", "run")["state"])
+            assertEquals("parked", f.sessions.resourceStatus("B", "run")["state"])
+            assertEquals(1, f.sessions.backgroundHeldSlots())
+            assertNotNull(f.sessions.parkedDisplay(f.task("B").tasks.snapshot().id))
+            assertEquals("released", f.sessions.releaseResources("B", "run")["state"])
+            assertEquals(0, f.sessions.backgroundHeldSlots())
+        }
+    }
+
+    @Test fun resourceStatusReportsReleasingUntilCleanupCompletes() {
+        Fixture(park = { true }).use { f ->
+            assertFalse(f.screen("A", true).isError)
+            f.end("A")
+            val entered = CountDownLatch(1)
+            val finish = CountDownLatch(1)
+            f.cleanup = {
+                entered.countDown()
+                check(finish.await(5, TimeUnit.SECONDS))
+            }
+            val releasing = f.pool.submit<Map<String, Any?>> {
+                f.sessions.releaseResources("A", "run", timeoutMs = 5_000)
+            }
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                val status = f.sessions.resourceStatus("A", "run")
+                assertEquals("releasing", status["state"])
+                assertEquals(true, ((status["resources"] as List<*>).single() as Map<*, *>)["releasing"])
+                finish.countDown()
+                val result = releasing.get(5, TimeUnit.SECONDS)
+                assertEquals("released", result["state"])
+                assertNotNull(result["receipt"])
+            } finally { finish.countDown() }
+        }
+    }
+
+    @Test fun tenResourceCyclesReleaseEachRunsDisplayAndKeepReceiptsScoped() {
+        Fixture(park = { true }).use { f ->
+            for (i in 1..10) {
+                val run = "r$i"
+                assertFalse(f.screen("A", true, run).isError)
+                assertEquals("active", f.sessions.resourceStatus("A", run)["state"])
+                f.end("A", run)
+                assertEquals("parked", f.sessions.resourceStatus("A", run)["state"])
+                val released = f.sessions.releaseResources("A", run)
+                assertEquals("released", released["state"])
+                assertTrue((released["receipt"] as Map<*, *>).containsKey("released"))
+                assertEquals(0, f.sessions.backgroundHeldSlots())
+                assertEquals("released", f.sessions.resourceStatus("A", run)["state"])
+            }
         }
     }
 

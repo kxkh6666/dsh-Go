@@ -1,0 +1,123 @@
+name: Stage9 side-by-side test APK
+
+# Builds a debug-signed, side-by-side DSH Go test package (.test) from the
+# patched host source on an x86_64 GitHub-hosted runner. No release signing
+# material, no uninstall of the installed DSH Go, and no Android system
+# settings are required. The companion pack is intentionally omitted because
+# it is a separate licensed asset; phone control itself is unaffected.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage9-side-test
+  cancel-in-progress: true
+
+env:
+  TZ: Asia/Shanghai
+  GRADLE_OPTS: -Xmx2560m -XX:MaxMetaspaceSize=768m -XX:ReservedCodeCacheSize=256m -Dorg.gradle.daemon=false -Dorg.gradle.vfs.watch=false -Dorg.gradle.workers.max=2
+  FLUTTER_VERSION: 3.47.7
+  GRADLE_VERSION: 9.3.1
+  COMPILE_SDK: 36
+  NDK_VERSION: 28.2.13676358
+  OFFICIAL_APK_SHA256: 34af068cfd002d331047fbce7b9b8ff5cb54a04a39e80580a40e750edc9d54e4
+
+jobs:
+  build-side-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.7'
+          channel: stable
+          cache: true
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android build components
+        run: |
+          set -euo pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "platforms;android-${COMPILE_SDK}" "build-tools;${COMPILE_SDK}.0.0" \
+            "ndk;${NDK_VERSION}" "cmake;3.22.1"
+
+      - name: Configure local properties and use system Gradle 9.3.1
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get --enforce-lockfile
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$ANDROID_HOME" "$FLUTTER_ROOT" > android/local.properties
+          printf '#!/bin/sh\nexec gradle "$@"\n' > android/gradlew
+          chmod +x android/gradlew
+
+      - name: Host JVM regression tests (patched resource lifecycle)
+        working-directory: app/android
+        run: |
+          set -euo pipefail
+          gradle --stacktrace :app:testArm64DebugUnitTest -x :app:compileFlutterBuildArm64Debug
+
+      - name: Fetch official runtime assets for the patched source build
+        run: |
+          set -euo pipefail
+          APK="$RUNNER_TEMP/dsh-go-2.1.2-arm64.apk"
+          curl -fL --retry 3 -o "$APK" \
+            "https://github.com/ccch1mneyyy/dsh-Go/releases/download/v2.1.2/dsh-go-2.1.2-arm64.apk"
+          echo "${OFFICIAL_APK_SHA256}  ${APK}" | sha256sum -c -
+          mkdir -p runtime/out/arm64-v8a/assets/runtime runtime/out/arm64-v8a/jniLibs/arm64-v8a \
+            runtime/out-tawcroot/jniLibs/arm64-v8a
+          unzip -q "$APK" 'assets/runtime/*' -d "$RUNNER_TEMP/apk-runtime"
+          cp -a "$RUNNER_TEMP/apk-runtime/assets/runtime/." runtime/out/arm64-v8a/assets/runtime/
+          for lib in libproot.so libproot-loader.so libtalloc.so libandroid-shmem.so; do
+            unzip -p "$APK" "lib/arm64-v8a/$lib" > "runtime/out/arm64-v8a/jniLibs/arm64-v8a/$lib"
+          done
+          unzip -p "$APK" lib/arm64-v8a/libtawcroot.so > runtime/out-tawcroot/jniLibs/arm64-v8a/libtawcroot.so
+          python3 -I tooling/check_runtime_bundle.py arm64
+
+      - name: Build side-by-side test APK (debug signing, no release key)
+        env:
+          DSH_SIDE_BUILD: '1'
+        run: |
+          set -euo pipefail
+          # App label/package suffix are selected by DSH_SIDE_BUILD in build.gradle.kts.
+          # No app/android/key.properties is present, so release falls back to debug signing.
+          (cd app && flutter build apk --release --flavor arm64 --target-platform android-arm64 \
+            --build-name 2.1.2 --build-number 12190816 \
+            --dart-define=DSH_APP_VERSION=2.1.2+12190816)
+
+      - name: Verify side package and signature
+        run: |
+          set -euo pipefail
+          APK="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
+          test -f "$APK"
+          cp "$APK" "$RUNNER_TEMP/dsh-go-stage9-side-test.apk"
+          "$ANDROID_HOME/build-tools/${COMPILE_SDK}.0.0/aapt2" dump badging "$APK" | sed -n '1p'
+          "$ANDROID_HOME/build-tools/${COMPILE_SDK}.0.0/apksigner" verify --print-certs "$APK"
+          pkg=$("$ANDROID_HOME/build-tools/${COMPILE_SDK}.0.0/aapt2" dump badging "$APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          test "$pkg" = "io.github.ccch1mneyyy.dsh_app.test"
+          sha256sum "$APK" > "$RUNNER_TEMP/dsh-go-stage9-side-test.apk.sha256"
+          cat "$RUNNER_TEMP/dsh-go-stage9-side-test.apk.sha256"
+
+      - name: Upload test APK and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage9-side-test-apk
+          path: |
+            ${{ runner.temp }}/dsh-go-stage9-side-test.apk
+            ${{ runner.temp }}/dsh-go-stage9-side-test.apk.sha256
+          retention-days: 14
+          if-no-files-found: error

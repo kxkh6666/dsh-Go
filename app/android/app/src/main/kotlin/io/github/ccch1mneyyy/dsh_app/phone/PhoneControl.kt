@@ -285,7 +285,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         } catch (_: PhoneTaskSessions.CapacityExceeded) {
             PhoneBridge.EndWork(McpServer.error(end.id, -32000, PhoneTaskSessions.CAPACITY_MESSAGE)) {}
         }
-    }, ::prepareSkillRpc)
+    }, ::prepareSkillRpc, ::resourceRpc)
 
     /** Independent of companion admission: the normal master switch, owner and user gate apply. */
     internal fun newDebugProbeRun(): PhoneProbeRun {
@@ -1137,6 +1137,16 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         }
         RuntimeController.get(app).phoneSkills(null) { learnedSkills.ui(method, args, it) }
             .whenComplete { value, failure -> done(if (failure == null) value else skillError(failure)) }
+    }
+
+    private fun resourceRpc(call: McpServer.Dispatch.Resources): () -> String = {
+        val value = when (call.op) {
+            "status" -> sessions.resourceStatus(call.sessionId, call.runId)
+            "release" -> sessions.releaseResources(call.sessionId, call.runId, call.includeActive)
+            else -> null
+        }
+        if (value == null) McpServer.error(call.id, McpServer.INVALID_PARAMS, "Invalid phone resource operation")
+        else McpServer.result(call.id, value)
     }
 
     private fun prepareSkillRpc(call: McpServer.Dispatch.Skills): () -> String {

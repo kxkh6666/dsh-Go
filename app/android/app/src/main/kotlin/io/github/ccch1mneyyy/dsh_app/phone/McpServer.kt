@@ -67,6 +67,9 @@ class McpServer(
         class RunEnd(val id: Any?, val sessionId: String, val runId: String, val completion: String) : Dispatch {
             fun ack(): String = result(id, emptyMap<String, Any?>())
         }
+        /** Resource lifecycle queries/releases are bridge control RPCs, not model-visible tools. */
+        class Resources(val id: Any?, val op: String, val sessionId: String, val runId: String,
+                        val includeActive: Boolean) : Dispatch
 
         class Call(val id: Any?, val name: String, val args: Map<String, Any?>, val caller: PhoneCaller?,
                    private val server: McpServer, val dispatchSeq: Long? = null) : Dispatch {
@@ -85,7 +88,7 @@ class McpServer(
         Dispatch.None -> null
         is Dispatch.Reply -> d.line
         is Dispatch.Call -> d.run()
-        is Dispatch.RunEnd, is Dispatch.Skills -> null
+        is Dispatch.RunEnd, is Dispatch.Skills, is Dispatch.Resources -> null
     }
 
     fun dispatch(line: String, onToolsList: (() -> Unit)? = null): Dispatch {
@@ -130,6 +133,16 @@ class McpServer(
                     Dispatch.Reply(error(id, INVALID_PARAMS, "Invalid phone run end context"))
                 } else Dispatch.RunEnd(id, session, run, completion as String)
             }
+            "dsh-go/phone-resources" -> {
+                val session = PhoneCaller.identifier(params["sessionId"])
+                val run = PhoneCaller.identifier(params["runId"])
+                val op = params["op"] as? String
+                val include = params["includeActive"]
+                if (params["v"] != 1L || session == null || run == null || op !in setOf("status", "release") ||
+                    (include != null && include !is Boolean)) {
+                    Dispatch.Reply(error(id, INVALID_PARAMS, "Invalid phone resources context"))
+                } else Dispatch.Resources(id, op as String, session, run, include == true)
+            }
             "tools/call" -> {
                 val name = params["name"] as? String
                     ?: return Dispatch.Reply(error(id, INVALID_PARAMS, "tools/call needs a tool name"))
@@ -164,7 +177,8 @@ class McpServer(
         "capabilities" to mapOf(
             "tools" to mapOf("listChanged" to (unavailableTool != null)),
             "experimental" to mapOf(PhoneCaller.META_KEY to mapOf("v" to 1, "taskIsolation" to 1, "parallelLimit" to 1, "runLifecycle" to 1,
-                "backgroundParallelism" to mapOf("v" to 1, "maxLimit" to 3, "defaultLimit" to 1))),
+                "backgroundParallelism" to mapOf("v" to 1, "maxLimit" to 3, "defaultLimit" to 1)),
+                "dsh-go/phone-resources" to mapOf("v" to 1, "status" to true, "release" to true, "runScoped" to true)),
         ),
         "serverInfo" to linkedMapOf("name" to "dsh-app-phone", "version" to serverVersion),
     )
